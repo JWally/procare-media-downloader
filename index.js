@@ -131,13 +131,59 @@ const extractChildData = async (childId, page, date_from, date_to, data) => {
 const getFileExtension = (url) => new URL(url).pathname.split('.').pop();
 
 /**
+ * Determines if a file is a video based on its extension or metadata.
+ * @param {string} url - The URL of the file.
+ * @param {Object} metadata - Metadata object that might contain video information.
+ * @returns {boolean} True if the file is likely a video.
+ */
+const isVideoFile = (url, metadata) => {
+    const extension = getFileExtension(url).toLowerCase();
+    const videoExtensions = ['mp4', 'mov', 'avi', 'mkv', 'webm', 'flv', 'm4v', 'mpeg', 'mpg'];
+    return videoExtensions.includes(extension) || metadata.is_video === true;
+};
+
+/**
+ * Downloads a file using direct navigation (for video files that may have CORS/auth issues).
+ * @param {string} url - The URL of the file to download.
+ * @param {string} filename - The desired filename for the download.
+ * @returns {Promise<boolean>} True if the download link was created successfully.
+ */
+const downloadViaNavigation = async (url, filename) => {
+    try {
+        // Create a temporary link for direct navigation download
+        const link = document.createElement("a");
+        link.href = url;
+        link.setAttribute("download", filename);
+        link.setAttribute("target", "_blank");
+
+        // Add the link to the document temporarily
+        document.body.appendChild(link);
+
+        // Trigger the download
+        link.click();
+
+        // Clean up
+        document.body.removeChild(link);
+
+        console.log(`Initiated direct download for ${filename}`);
+        return true;
+    } catch (error) {
+        console.error(`Failed to initiate direct download for ${filename}:`, error);
+        return false;
+    }
+};
+
+/**
  * Fetches a file from a URL and downloads it, naming it according to provided metadata.
+ * Includes retry logic for failed downloads and special handling for video files.
  * @async
  * @param {string} url - The URL of the file to download.
  * @param {Object} metadata - Metadata object containing 'created_at' and 'id' properties.
+ * @param {number} [maxRetries=3] - Maximum number of retry attempts.
+ * @param {number} [retryDelay=1000] - Delay in milliseconds between retries.
  * @returns {Promise<boolean>} True if download is successful, false otherwise.
  */
-const fetchAndDownload = async (url, metadata) => {
+const fetchAndDownload = async (url, metadata, maxRetries = 3, retryDelay = 1000) => {
 
     // Extract date from metadata and format it
     let date_of = metadata.created_at.replace(/\..*$/, "");
@@ -156,34 +202,74 @@ const fetchAndDownload = async (url, metadata) => {
     // Construct the filename using date, id, and file extension
     let filename = `${date_of}_${id}.${extension}`;
 
-    try {
-        // Fetch the file from the URL
-        const response = await fetch(url);
-        // Throw an error if the fetch operation fails
-        if (!response.ok) throw new Error(`Failed to fetch ${url}: ${response.statusText}`);
-
-        // Create a blob from the response data
-        const blob = await response.blob();
-
-        // Create a download link for the blob
-        const link = document.createElement("a");
-        link.href = URL.createObjectURL(blob);
-        link.setAttribute("download", filename);
-
-        // Trigger the file download
-        link.click();
-
-        // Clean up by removing the link and revoking the created URL
-        link.remove();
-        URL.revokeObjectURL(link.href);
-
-        // Return true indicating the download was successful
-        return true;
-    } catch (error) {
-        // Log and return false in case of an error
-        console.error(`Error in fetchAndDownload:`, error);
-        return false;
+    // For video files, try direct navigation first as it often works better
+    if (isVideoFile(url, metadata)) {
+        console.log(`Attempting direct download for video file: ${filename}`);
+        const directDownloadSuccess = await downloadViaNavigation(url, filename);
+        if (directDownloadSuccess) {
+            return true;
+        }
+        console.log(`Direct download failed for ${filename}, falling back to fetch method`);
     }
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+            // Fetch the file from the URL with additional headers for video content
+            const response = await fetch(url, {
+                method: 'GET',
+                headers: {
+                    'Accept': '*/*',
+                    'Accept-Encoding': 'identity',
+                    'Range': 'bytes=0-', // Request full range to ensure complete video download
+                },
+                cache: 'no-cache'
+            });
+
+            // Throw an error if the fetch operation fails
+            if (!response.ok) throw new Error(`Failed to fetch ${url}: ${response.statusText}`);
+
+            // Get the content type from response headers
+            const contentType = response.headers.get('content-type') || 'application/octet-stream';
+
+            // Create a blob from the response data with proper content type
+            const blob = await response.blob();
+            const typedBlob = new Blob([blob], { type: contentType });
+
+            // Create a download link for the blob
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(typedBlob);
+            link.setAttribute("download", filename);
+
+            // Add link to document temporarily for better compatibility
+            document.body.appendChild(link);
+
+            // Trigger the file download
+            link.click();
+
+            // Clean up by removing the link and revoking the created URL
+            document.body.removeChild(link);
+            URL.revokeObjectURL(link.href);
+
+            console.log(`Successfully downloaded ${filename} via fetch`);
+            // Return true indicating the download was successful
+            return true;
+        } catch (error) {
+            console.error(`Attempt ${attempt}/${maxRetries} failed for ${filename}:`, error);
+
+            // If this was the last attempt, return false
+            if (attempt === maxRetries) {
+                console.error(`All ${maxRetries} attempts failed for ${filename}`);
+                return false;
+            }
+
+            // Wait before retrying (exponential backoff)
+            const delay = retryDelay * Math.pow(2, attempt - 1);
+            console.log(`Retrying ${filename} in ${delay}ms...`);
+            await new Promise(resolve => setTimeout(resolve, delay));
+        }
+    }
+
+    return false;
 }
 
 
@@ -282,6 +368,7 @@ const main = async () => {
     const startDate = document.querySelector("#start_date").value;
     const endDate = document.querySelector("#end_date").value;
     const selectedChild = document.querySelector("#child_selector").value;
+    const selectedMediaType = document.querySelector("#media_type_selector").value;
 
     // Step 1: Retrieve list of children
     const children = await listChildren();
@@ -315,10 +402,18 @@ const main = async () => {
     link.download = `${dateString}_primrose.json`;
     link.click();
 
-    // Step 3: Filter events to include only photos and videos
-    const multiMedia = data
+    // Step 3: Filter events to include photos and/or videos based on selection
+    let multiMedia = data
         .filter(x => x.activity_type === "photo_activity" || x.activity_type === "video_activity")
         .map(x => x.activiable);
+
+    // Apply media type filter
+    if (selectedMediaType === "photos") {
+        multiMedia = multiMedia.filter(item => !isVideoFile(item.main_url || item.video_file_url, item));
+    } else if (selectedMediaType === "videos") {
+        multiMedia = multiMedia.filter(item => isVideoFile(item.main_url || item.video_file_url, item));
+    }
+    // If selectedMediaType === "both", no additional filtering needed
 
     document.querySelector("#marquee").innerText = `Downloading ${multiMedia.length} files...`;
 
@@ -381,6 +476,16 @@ document.querySelector("body").innerHTML = `
                                             <label for="child_selector" style="font-size: 18px; color: grey; margin-right: 15px;">Select Child:</label>
                                             <select id="child_selector" style="border: none; height: 40px; font-size: large; border-radius: 10px; text-align: center; padding: 0 15px; background-color: white; min-width: 200px;">
                                                 <option value="">Loading children...</option>
+                                            </select>
+                                        </div>
+
+                                        <!-- MEDIA TYPE SELECTOR ROW -->
+                                        <div class="form__row form--inline" style="justify-content: center; margin-bottom: 20px;">
+                                            <label for="media_type_selector" style="font-size: 18px; color: grey; margin-right: 15px;">Media Type:</label>
+                                            <select id="media_type_selector" style="border: none; height: 40px; font-size: large; border-radius: 10px; text-align: center; padding: 0 15px; background-color: white; min-width: 200px;">
+                                                <option value="both">Photos and Videos</option>
+                                                <option value="photos">Photos Only</option>
+                                                <option value="videos">Videos Only</option>
                                             </select>
                                         </div>
 
