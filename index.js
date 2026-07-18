@@ -1,14 +1,13 @@
 /**
- * Batch size for processing arrays in chunks.
+ * Number of downloads to keep in flight at once.
  * @constant {number}
  */
-const batchSize = 2;
-
+const batchSize = 4;
 
 /**
  * Performs a GET request to a specified URL.
  * This function is tailored for Procare's API, including authorization and custom headers.
- * 
+ *
  * @async
  * @param {string} url - The URL to send the GET request to.
  * @returns {Promise<Object>} The response data in JSON format.
@@ -17,10 +16,10 @@ const curl = async (url) => {
 
     // Retrieve user auth token from local storage
     var auth_token = JSON.parse(JSON.parse(localStorage["persist:kinderlime"]).currentUser).data.auth_token;
-    
+
     // Modify the current host for API request
     let apiHost = location.host.replace('schools','api-school');
-    
+
     // Execute fetch request with custom headers including authorization
     let response = await  fetch(url, {
         "headers": {
@@ -56,18 +55,18 @@ const curl = async (url) => {
  * @returns {Promise<Array>} An array of children from the API.
  */
   const listChildren = async () => {
-    
+
     // get the actual subdomain we need to use here
     let apiHost = location.host.replace('schools','api-school');
-    
+
     // set up the actual URL to hit
     let url = `https://${apiHost}/api/web/parent/kids/`
-    
+
     // get information from it
     let responseData = await curl(url);
-    
+
     return responseData;
-    
+
   }
 
 /**
@@ -81,40 +80,40 @@ const curl = async (url) => {
  * @returns {Promise<Array>} The complete dataset for the child.
  */
 const extractChildData = async (childId, page, date_from, date_to, data) => {
-    
+
     // Initialize page number if not provided
     if (!page) {
         page = 1;
     }
-    
+
     // Set a default future end date if not provided
     if (!date_to) {
         date_to = "2031-07-30";
     }
-    
+
     // Set a default past start date if not provided
     if (!date_from) {
         date_from = "2000-01-01";
     }
-    
+
     // Modify the current host to form the API endpoint
     let apiHost = location.host.replace('schools', 'api-school');
-    
+
     // Construct the URL for the API request
     let url = `https://${apiHost}/api/web/parent/daily_activities/?kid_id=${childId}&filters%5Bdaily_activity%5D%5Bdate_to%5D=${date_to}&filters%5Bdaily_activity%5D%5Bdate_from%5D=${date_from}&page=${page}`;
-    
+
     // Make an API call using the constructed URL
     let info = await curl(url);
 
     // Check if there are activities returned for the current page
     if (info.daily_activities.length !== 0) {
-        
+
         // Add the fetched activities to the accumulated data
         info = data.concat(info.daily_activities);
         document.querySelector("#marquee").innerText = `Collecting Info From Page ${page}`;
         console.log(info);
         page++;
-        
+
         // Recursively call function for the next page
         return extractChildData(childId, page, date_from, date_to, info);
     } else {
@@ -131,124 +130,157 @@ const extractChildData = async (childId, page, date_from, date_to, data) => {
 const getFileExtension = (url) => new URL(url).pathname.split('.').pop();
 
 /**
- * Fetches a file from a URL and downloads it, naming it according to provided metadata.
- * @async
- * @param {string} url - The URL of the file to download.
- * @param {Object} metadata - Metadata object containing 'created_at' and 'id' properties.
- * @returns {Promise<boolean>} True if download is successful, false otherwise.
+ * Builds the on-disk filename for a media item the same way the original
+ * script did, so it lines up with files that were already downloaded
+ * through the browser's normal download flow (which silently swaps
+ * filesystem-illegal characters like ":" for "_").
+ * @param {string} url - The URL of the file (used to infer the extension).
+ * @param {Object} metadata - Metadata object containing 'created_at' and 'id'.
+ * @returns {string} The filename.
  */
-const fetchAndDownload = async (url, metadata) => {
-  
-    // Extract date from metadata and format it
-    let date_of = metadata.created_at.replace(/\..*$/, "");
-
-    // Extract ID from metadata
+const buildFilename = (url, metadata) => {
+    let date_of = metadata.created_at.replace(/\..*$/, "").replace(/:/g, "_");
     let id = metadata.id;
-    
-    // Get the file extension from the URL
+
     let extension = getFileExtension(url);
-    
-    // Default to 'mpeg' if the extension is too long
     if (extension.length > 5) {
         extension = "mpeg";
     }
-    
-    // Construct the filename using date, id, and file extension
-    let filename = `${date_of}_${id}.${extension}`;
-  
-    try {
-        // Fetch the file from the URL
-        const response = await fetch(url);
-        // Throw an error if the fetch operation fails
-        if (!response.ok) throw new Error(`Failed to fetch ${url}: ${response.statusText}`);
 
-        // Create a blob from the response data
-        const blob = await response.blob();
-        
-        // Create a download link for the blob
-        const link = document.createElement("a");
-        link.href = URL.createObjectURL(blob);
-        link.setAttribute("download", filename);
-
-        // Trigger the file download
-        link.click();
-
-        // Clean up by removing the link and revoking the created URL
-        link.remove();
-        URL.revokeObjectURL(link.href);
-
-        // Return true indicating the download was successful
-        return true;
-    } catch (error) {
-        // Log and return false in case of an error
-        console.error(`Error in fetchAndDownload:`, error);
-        return false;
-    }
-}
-
-
-
-/**
- * Splits an array into chunks of a specified size.
- * @param {Array} array - The array to split.
- * @param {number} chunkSize - The size of each chunk.
- * @returns {Array<Array>} An array of chunks.
- */
-const chunkArray = (array, chunkSize) => {
-    const chunks = [];
-    for (let i = 0; i < array.length; i += chunkSize) {
-        chunks.push(array.slice(i, i + chunkSize));
-    }
-    return chunks;
+    return `${date_of}_${id}.${extension}`;
 };
 
 /**
- * Executes a list of tasks in batches, ensuring that a certain number of tasks are always running in parallel.
- * 
- * @param {Array<Function>} tasks - An array of tasks to be executed. Each task is expected to be a function returning a Promise.
- * @param {number} batchSize - The maximum number of tasks to run in parallel.
- * @returns {Promise<Array>} A promise that resolves with an array of results from the executed tasks.
+ * Checks whether a non-empty file already exists in the target directory.
+ * @async
+ * @param {FileSystemDirectoryHandle} dirHandle
+ * @param {string} filename
+ * @returns {Promise<boolean>}
  */
-const executeInBatches = async (tasks, batchSize) => {
-    let active = []; // Array to keep track of active promises
-    let results = []; // Array to store results of all tasks
+const fileAlreadySaved = async (dirHandle, filename) => {
+    try {
+        const fileHandle = await dirHandle.getFileHandle(filename);
+        const file = await fileHandle.getFile();
+        return file.size > 0;
+    } catch (error) {
+        return false;
+    }
+};
 
-    for (const task of tasks) {
-      // Determine the URL to fetch based on whether the item is a video or not
-      const taskURL = task.is_video ? task.video_file_url : task.main_url;
-      
-      // Create a promise for each task
-      const promise = fetchAndDownload(taskURL, task).then(result => {
-          // Once a promise is resolved, remove it from the active array
-          active = active.filter(p => p !== promise);
-          return result;
-      });
+/**
+ * Writes a Blob directly to a file in the target directory, streaming it
+ * to disk rather than holding it in memory as part of a larger archive.
+ * @async
+ * @param {FileSystemDirectoryHandle} dirHandle
+ * @param {string} filename
+ * @param {Blob} blob
+ */
+const saveBlobToDir = async (dirHandle, filename, blob) => {
+    const fileHandle = await dirHandle.getFileHandle(filename, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+};
 
-      // Add the newly created promise to the active and results arrays
-      active.push(promise);
-      results.push(promise);
+/**
+ * Fetches a single media file and writes it straight to the chosen folder.
+ * Skips files that are already present so re-running the extractor against
+ * the same folder resumes instead of re-fetching everything. Unlike the
+ * old `<a download>` approach, this never triggers a browser download
+ * prompt, so it isn't subject to Chrome's "blocked multiple automatic
+ * downloads" protection.
+ * @async
+ * @param {FileSystemDirectoryHandle} dirHandle
+ * @param {string} url
+ * @param {Object} metadata
+ * @returns {Promise<{status: string, filename: string, id: string, url: string, error?: string}>}
+ */
+const fetchAndSave = async (dirHandle, url, metadata) => {
+    const filename = buildFilename(url, metadata);
+    const id = metadata.id;
 
-      // If the number of active promises reaches the batch size, wait for one to complete before continuing
-      if (active.length >= batchSize) {
-          await Promise.race(active);
-      }
+    if (await fileAlreadySaved(dirHandle, filename)) {
+        return { status: "skipped", filename, id, url };
     }
 
-    // Wait for all promises to complete and return their results
+    try {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`Failed to fetch ${url}: ${response.statusText}`);
+
+        const blob = await response.blob();
+        await saveBlobToDir(dirHandle, filename, blob);
+
+        return { status: "saved", filename, id, url };
+    } catch (error) {
+        console.error(`Error saving ${filename}:`, error);
+        return { status: "failed", filename, id, url, error: String(error) };
+    }
+};
+
+/**
+ * Runs fetch/save tasks with a bounded number in flight at once, reporting
+ * progress as each one settles.
+ * @async
+ * @param {FileSystemDirectoryHandle} dirHandle
+ * @param {Array<Object>} tasks - activiable objects (photo/video metadata).
+ * @param {number} batchSize - Max concurrent downloads.
+ * @param {Function} [onProgress] - Called as (done, total, result) after each task settles.
+ * @returns {Promise<Array>} Results for every task.
+ */
+const processInBatches = async (dirHandle, tasks, batchSize, onProgress) => {
+    let active = [];
+    let results = [];
+    let done = 0;
+
+    for (const task of tasks) {
+        const taskURL = task.is_video ? task.video_file_url : task.main_url;
+
+        const promise = fetchAndSave(dirHandle, taskURL, task).then(result => {
+            active = active.filter(p => p !== promise);
+            done++;
+            if (onProgress) onProgress(done, tasks.length, result);
+            return result;
+        });
+
+        active.push(promise);
+        results.push(promise);
+
+        if (active.length >= batchSize) {
+            await Promise.race(active);
+        }
+    }
+
     return Promise.all(results);
 };
 
 /**
- * Main function to orchestrate the fetching, processing, and downloading of children's data.
- * Interacts with the UI to provide feedback on the process.
+ * Main function to orchestrate the fetching, processing, and saving of
+ * children's data. Interacts with the UI to provide feedback on progress.
  * @async
  * @returns {Promise<void>} A promise that resolves when the entire process is completed.
  */
 const main = async () => {
-  
+
+    if (!window.showDirectoryPicker) {
+        alert("This browser doesn't support the File System Access API (window.showDirectoryPicker), which this tool needs in order to save files straight to a folder. Please use a recent version of Chrome or Edge.");
+        return;
+    }
+
+    // Ask up front which folder to save everything into. Requesting
+    // "readwrite" here avoids a second permission prompt later. Point this
+    // at a folder you've used before and already-downloaded files will be
+    // skipped automatically.
+    let dirHandle;
+    try {
+        dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+    } catch (error) {
+        // User cancelled the picker.
+        return;
+    }
+
     const startDate = document.querySelector("#start_date").value;
     const endDate = document.querySelector("#end_date").value;
-  
+
     // Step 1: Retrieve list of children
     const children = await listChildren();
 
@@ -262,30 +294,49 @@ const main = async () => {
     // Flatten the array to merge all children's data into a single array
     data = data.flat();
 
-    // Create and download a blob containing the compiled data
-    const blob = new Blob([JSON.stringify(data, null, "\t")], {
+    const dateString = new Date().toISOString().replace(/:/g, "_");
+
+    // Save the raw activity export into the chosen folder instead of
+    // triggering a separate browser download.
+    const jsonBlob = new Blob([JSON.stringify(data, null, "\t")], {
         type: "text/json;charset=utf8;"
     });
-    
-    const link = document.createElement("a");
-    const dateString = new Date().toISOString();
-    link.href = window.URL.createObjectURL(blob);
-    link.download = `${dateString}_primrose.json`;
-    link.click();
+    await saveBlobToDir(dirHandle, `${dateString}_primrose.json`, jsonBlob);
 
     // Step 3: Filter events to include only photos and videos
     const multiMedia = data
         .filter(x => x.activity_type === "photo_activity" || x.activity_type === "video_activity")
         .map(x => x.activiable);
-        
-    document.querySelector("#marquee").innerText = `Downloading ${multiMedia.length} files...`;
 
-    // Step 4: Download multimedia content in batches
-    await executeInBatches(multiMedia, batchSize);
-    
-    
-    
-    alert("DONE!");
+    document.querySelector("#marquee").innerText = `Saving ${multiMedia.length} files...`;
+
+    // Step 4: Fetch and save multimedia content in batches, straight to disk
+    const results = await processInBatches(dirHandle, multiMedia, batchSize, (done, total, result) => {
+        document.querySelector("#marquee").innerText = `${done} / ${total} (${result.status})`;
+    });
+
+    const saved = results.filter(r => r.status === "saved");
+    const skipped = results.filter(r => r.status === "skipped");
+    const failed = results.filter(r => r.status === "failed");
+
+    // If anything failed, write it out so it's easy to see what to retry
+    // instead of silently ending up short again.
+    if (failed.length > 0) {
+        console.error("Failed downloads:", failed);
+        const failuresBlob = new Blob([JSON.stringify(failed, null, "\t")], {
+            type: "text/json;charset=utf8;"
+        });
+        await saveBlobToDir(dirHandle, `${dateString}_failures.json`, failuresBlob);
+    }
+
+    document.querySelector("#marquee").innerText = "DONE!";
+    alert(
+        `Done!\n\n` +
+        `Saved: ${saved.length}\n` +
+        `Already had (skipped): ${skipped.length}\n` +
+        `Failed: ${failed.length}` +
+        (failed.length ? `\n\nSee ${dateString}_failures.json in the folder for what to retry.` : "")
+    );
 };
 
 
@@ -297,20 +348,20 @@ document.querySelector("body").innerHTML = `
         .section{
           margin-left: 0px;
         }
-        
+
         .carer-dashboard__section {
             width: 100%;
             padding-right: 16px;
             background: #f4f4f4;
         }
-    
+
     </style>
-    
-    
+
+
     <div id="root-app">
         <div class="app">
             <div class="app__inner">
-            
+
                 <!-- HEADER -->
                 <header class="topbar"></header>
 
@@ -319,18 +370,19 @@ document.querySelector("body").innerHTML = `
                     <div class="carer-dashboard">
                         <div class="carer-dashboard__section">
                             <div class="carer-dashboard__content">
-                            
+
                                 <!-- PREAMBLE -->
                                 <div style="text-align: center;">
                                     <h1 style="padding-top:15px;font-size:75px;color:grey;" data-bind="text: 'procare'">procare excavator</h1>
-                                    
+
                                     <h3 style="padding-top:15px;font-size:25px;color:grey;margin-top: 25px; margin-bottom: 25px;">Questions, Comments, Concerns? <br />Feel Free to Contact me::</h3>
-                                    
+
                                     <p>source code: <a href="https://github.com/JWally/procare-media-downloader">GitHub</a></p>
                                     <p>e-mail: <a href="mailto: justin@wolcott.io">justin@wolcott.io</a></p>
                                     <p>linkedin: <a href="https://www.linkedin.com/in/justinwwolcott/">https://www.linkedin.com/in/justinwwolcott/</a></p>
+                                    <p>Clicking EXTRACT will ask you to choose a folder. Each photo/video is saved straight into it; if a file with that name is already there, it's left alone and not re-downloaded. Point this at the same folder every time to only fetch what's missing.</p>
                                 </div>
-                                
+
                                 <!-- FORM -->
                                 <div style="text-align: center; margin-top: 30px; margin-bottom: 30px; height: reset;">
                                    <div style="justify-content: center;">
@@ -356,18 +408,12 @@ document.querySelector("body").innerHTML = `
                                                     </div>
                                                 </div>
                                             </div>
-                                            
-                                            <a onclick="main();" class="button carer-dashboard__button--pay" style="width:20%; margin-left: 10px; display: table;" id="start-the-reactor-quaide">
+                                            <a class="button carer-dashboard__button--pay" style="width:20%; margin-left: 10px; display: table;" id="start-the-reactor-quaide">
                                               <span style="display: table-cell; vertical-align: middle; font-size: 25px;">EXTRACT</span>
                                             </a>
                                         </div>
                                    </div>
                                 </div>
-                                
-                                
-                                
-                                
-                                
                                 <div style="text-align: center;">
                                     <h1 style="padding-top:15px;font-size:75px;color:red;" id="marquee">- - - </h1>
                                 </div>
@@ -379,5 +425,10 @@ document.querySelector("body").innerHTML = `
         </app>
     </div>
 `;
-    
-    
+
+// Wired up here instead of via an inline onclick="" attribute: when this
+// script is loaded indirectly (e.g. a bookmarklet doing fetch().then(eval)),
+// top-level const/let bindings like `main` aren't visible to inline HTML
+// event handlers, even though the function is defined correctly. Attaching
+// the listener directly closes over `main` instead of looking it up by name.
+document.querySelector("#start-the-reactor-quaide").addEventListener("click", main);
